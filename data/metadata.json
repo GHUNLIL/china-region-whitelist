@@ -1,0 +1,22 @@
+{
+  "generated_at": "2026-12-05T22:11:54.741229+00:00",
+  "schema": 2,
+  "ipv4_countries": 238,
+  "ipv6_countries": 232,
+  "sources": {
+    "country_ipv4": "https://www.ipdeny.com/ipblocks/data/countries/all-zones.tar.gz",
+    "country_ipv6": "https://www.ipdeny.com/ipv6/ipaddresses/blocks/ipv6-all-zones.tar.gz",
+    "cn_allocations": "https://ftp.apnic.net/stats/apnic/delegated-apnic-latest",
+    "cn_ipv4_routes": [
+      "misakaio/chnroutes2",
+      "gaoyifan/china-operator-ip",
+      "metowolf/iplist"
+    ],
+    "cloudflare": [
+      "https://raw.githubusercontent.com/ipverse/as-ip-blocks/master/as/13335/ipv4-aggregated.txt",
+      "https://raw.githubusercontent.com/ipverse/as-ip-blocks/master/as/13335/ipv6-aggregated.txt"
+    ],
+    "asn": "https://github.com/ipverse/as-ip-blocks"
+  },
+  "note": "Generation time is the successful sync time, not a guarantee of upstream real-time geolocation."
+}

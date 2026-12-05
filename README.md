@@ -4,7 +4,7 @@
 
 脚本不管理 `OUTPUT` 出站流量，服务器向外连接不受限制；默认只托管本机 `INPUT` 和 DNAT/端口转发类入站 `FORWARD` 流量，因此本机服务和 flvx 这类 nftables 端口转发会走同一套整机白名单。
 
-仓库会通过 GitHub Actions 每小时同步一次上游 CIDR 数据，并把 APNIC 国家级 `CN` IPv4、省份索引、省级 CIDR、家宽和全部内置 ASN 文件一起打进仓库。服务器端不需要安装 Python。
+仓库通过 GitHub Actions 每小时计划同步上游 CIDR 数据，将 IPv4/IPv6 国家库、Cloudflare AS13335 双栈库、省级 CIDR、家宽及内置 ASN 文件一起打包。`data/metadata.json` 记录最近成功同步时间和来源，`data/SHA256SUMS` 校验完整数据包。服务器端不需要安装 Python，也不新增自动更新定时器。GitHub 调度可能延迟，上游 ASN 数据通常每日更新，不能保证秒级实时或绝对准确的物理定位。
 
 默认入口面向中国大陆服务器：一行 `bash <(curl ...)` 会在打开配置菜单前，通过 GitHub 代理一次性下载并校验完整项目。进入菜单后，地区、家宽以及 DMIT、AWS、DDPS、HiNet、Nearoute、So-net、SoftBank 等内置 ASN 都只读本地文件，不会在选择或应用阶段临时联网。
 
@@ -17,6 +17,10 @@
 - `data/regions.tsv`：服务器 Bash 运行时读取的省份索引
 - `data/countries.tsv`：离线国家/地区代码索引
 - `data/country/*.txt`：各国家/地区的 IPv4 段
+- `data/country6/*.txt`、`data/countries6.tsv`：IPv6 国家库和索引
+- `data/cloudflare/ipv4.txt`、`data/cloudflare/ipv6.txt`：AS13335 双栈前缀
+- `tools/cloudflare_lib.sh`：Cloudflare 全端口例外和数据校验
+- `data/metadata.json`、`data/updated-at`、`data/SHA256SUMS`：成功同步时间、数据来源及完整性校验
 - `tools/country_lib.sh`：国家限制和 IPv6 防绕过规则
 - `tools/prepare_country_data.py`：生成离线国家数据
 - `data/country/CN.txt`：APNIC 国家级中国大陆 IPv4 段，用于“全国/CN”
@@ -68,7 +72,7 @@ sudo bash install.sh apply
 
 脚本默认进入分组后的键盘配置主界面。上/下键移动，空格勾选或取消，回车保存；多选页可以按 `A` 全选、`C` 清空、`Esc` 或 `Q` 取消。菜单上下移动支持首尾循环。
 
-主界面提供 9 个入口，其中新增“国家访问限制（一键屏蔽国外/指定国家）”，其余入口如下：
+主界面提供国家访问限制、Cloudflare AS13335 全端口放行，以及以下入口：
 
 1. 编辑默认白名单：勾选 `全国（中国大陆 CN）`、`三大运营商公众接入网（近似普通家宽）`，或具体省/自治区/直辖市。
 2. 编辑 ASN 白名单：多选 DMIT、AWS、DDPS、HiNet、Nearoute、So-net、SoftBank 等内置项，并可加入自定义 ASN。
@@ -81,11 +85,31 @@ sudo bash install.sh apply
 
 如果 `/etc/china-region-whitelist.conf` 已存在，脚本会把已保存的省份、ASN、端口规则、IP 例外和转发接口载入草案。再次进入编辑页时原有选项会自动勾选；直接返回或取消不会清空旧配置。端口策略修改会带入旧端口和选择，直接回车保留当前值，输入 `-` 才会明确清空可选字段。
 
-启用国家访问限制且包含 `CN` 时，同时允许 APNIC 标记为中国大陆的 IPv6 来源访问本机服务和所托管的 DNAT 转发（TCP/UDP 使用同一来源限制）；其他 IPv6 新连接继续拒绝。大陆 IPv6 按国家粒度放行，不套用现有仅适用于 IPv4 的省份、ASN 或端口 IP 策略。未选择 `CN` 的国家策略仍拒绝新的 IPv6 业务连接。
+启用国家访问限制时，IPv4 和 IPv6 均使用所选国家库；IPv6 国家库覆盖 232 个有分配数据的国家/地区，IPv4 覆盖 238 个。IPv6 按国家粒度放行，不套用仅适用于 IPv4 的省份、普通 ASN 或端口 IP 策略。没有 IPv6 分配记录的国家不产生 IPv6 允许项；索引中应存在但文件缺失或损坏时，应用失败。
 
-IPv6 数据位于 `data/country6/CN.txt`，由 `tools/prepare_ipv6_data.py` 随每小时数据流程同步；离线恢复直接使用已验证的本地数据。该数据表示 APNIC 登记的分配国家，不能保证每个地址的物理位置。缺失或损坏的数据会使应用操作失败，不会退化为全网放行。若机器还有其他独立 IPv6 防火墙，它们也必须允许对应大陆来源；本脚本不会覆盖其他表。
+IPv6 数据位于 `data/country6/`，来源为 IPdeny 的 RIR 分配列表，中国大陆额外合并 APNIC 的 CN IPv6 分配。数据库表示分配归属，不保证地址物理位置。其他独立防火墙表仍可能拒绝访问，本项目不会覆盖它们。
 
-IPv4 会先拒绝国家范围外的新连接，再按以下规则判断。普通规则优先级从高到低如下：
+## Cloudflare AS13335 全端口放行
+
+在主菜单选择“Cloudflare AS13335 全端口放行（IPv4/IPv6）”，可启用或关闭。默认关闭，已有配置缺少该字段时也按关闭处理。
+
+- 开启：`AS13335` 的 IPv4/IPv6 来源在本脚本托管范围内直接允许，覆盖全部端口和协议，包括 TCP/UDP、本机 INPUT 和选定范围的 DNAT FORWARD。
+- 优先级：已建立连接/回环保护之后，国家限制、端口限制、单 IP/ASN 拒绝规则之前。这是用户显式开启的例外，因此即使设置“仅允许 CN”，Cloudflare 来源仍可访问。
+- 关闭：移除特殊放行，恢复普通规则判断；不等于额外拉黑 Cloudflare。没有启用国家限制时，IPv6 仍保持原有未托管语义。
+- 配置保存为 `CN_ALLOW_CLOUDFLARE=1` 或 `0`，开机离线恢复。数据从 `ipverse/as-ip-blocks` 的 AS13335 双栈前缀同步，随仓库更新；不是仅放行 CDN 官网公布的回源网段，也不包含 Cloudflare 其他 ASN。
+
+```bash
+# 预览“仅允许 CN + Cloudflare AS13335 全端口例外”
+bash install.sh dry-run --offline --block-foreign --allow-cloudflare
+# 交互编辑现有配置，并明确启用 Cloudflare
+sudo bash install.sh apply --allow-cloudflare
+# 交互编辑现有配置，并关闭 Cloudflare 特殊放行
+sudo bash install.sh apply --no-cloudflare
+```
+
+CF 代理网站的源站看到的是 Cloudflare 来源；如果还需要按真实访客国家限制，应在 Cloudflare 或网站层配置。
+
+除开启的 Cloudflare 例外外，IPv4 会先拒绝国家范围外的新连接，再按以下规则判断。普通规则优先级从高到低如下：
 
 1. 单端口+单 IP 允许/屏蔽；同一单 IP 不允许同时配置相反动作。
 2. 单端口+ASN 允许/屏蔽；若同一来源同时命中端口 IP 与端口 ASN，以更具体的单 IP 为准。
@@ -121,9 +145,9 @@ bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/GHUNLIL
 ```
 
 - 使用两位国家/地区代码，不区分大小写，支持逗号分隔；完整列表在 `data/countries.tsv`。本次随包提供 238 个有 IPv4 分配数据的国家/地区。
-- 国家限制在既有连接、回环保护之后，在所有 ASN、单 IP、端口允许规则之前执行。其他国家的新连接会被拒绝，不能通过额外的 ASN 白名单绕过；国家范围内仍按原有端口和 IP 规则判断。
+- 国家限制在既有连接、回环保护和显式 Cloudflare 例外之后，在普通 ASN、单 IP、端口允许规则之前执行。普通 ASN 白名单不能绕过国家限制；IPv4 国家范围内仍按原有端口和 IP 规则判断。
 - 与原脚本一样，默认覆盖本机 `INPUT` 和 DNAT 入站 `FORWARD`，包括 TCP/UDP；不管理 `OUTPUT`、普通路由转发，也不终止已建立连接。接口限定仍生效。
-- **IPv4 按所选国家放行；新的 IPv6 业务连接全部拒绝**，防止 IPv6 绕过。保留回环、已建立连接和必要 ICMPv6 控制报文。这不是按国家放行 IPv6 的功能。iptables 后端开启此功能时必须有 `ip6tables`，缺少时会尝试安装依赖。
+- **IPv4 和 IPv6 均按所选国家库放行**，未匹配的新连接拒绝；保留回环、已建立连接和必要 ICMPv6 控制报文。iptables 后端需要 `ip6tables`，缺少时会尝试安装依赖。
 - SSH 临时 IP 也不能绕过国家限制。如果管理 IP 不在所选国家范围内，新 SSH 连接会被拒绝；务必通过新连接确认后再保存。超时清理和 `clear` 会一并移除 IPv6 防护规则。
 - 快捷命令建立新的国家配置草案，不载入旧的 ASN/端口/IP 例外；交互菜单选择国家限制会替换默认地区选择，并保留草案中的其他例外。要保留并编辑已有规则，请使用交互菜单。
 - 配置保存为 `CN_ALLOWED_COUNTRIES`，重启时离线恢复；旧配置缺少此字段时不启用额外国家限制。关闭国家限制后，普通地区/ASN 白名单仍然生效。
@@ -142,8 +166,8 @@ python3 tools/prepare_country_data.py
 ## 数据准确性说明
 
 - 省级 CIDR 是 IP 地理定位结果，不是运营商登记信息。手机 4G/5G、部分家宽出口经常被定位到其他省份或只定位到“中国”，约 7% 的国内地址不属于任何省份文件。如果只勾选了具体省份，异地用户或移动网络用户很可能连不上；需要稳定访问时建议改选 `全国（中国大陆 CN）`，或额外勾选“三大运营商公众接入网”。
-- 定时更新会做覆盖量检查：若新数据覆盖的地址数比仓库现有数据骤降（国家/家宽低于 95%，单个省份低于 70%），更新任务会失败并保留旧数据，避免上游临时出错导致误封。确认上游确实缩减时，可用 `python tools/prepare_data.py --refresh-index --force --allow-shrink` 或 `CN_ALLOW_SHRINK=1 bash tools/prepare_home_broadband_data.sh` 强制更新。
-- 已安装的服务器不会自动拿到新数据，请运行一次 `update-data`（见下文）后重新应用规则。
+- 定时更新会做覆盖量检查：若新数据覆盖的地址数比仓库现有数据骤降（双栈国家、Cloudflare、ASN、家宽低于 95%，单个省份低于 70%），更新任务会失败并保留旧数据，避免上游临时出错导致误封。确认上游确实缩减时，可用 `python tools/prepare_data.py --refresh-index --force --allow-shrink` 或 `CN_ALLOW_SHRINK=1 bash tools/prepare_home_broadband_data.sh` 强制更新。
+- 已安装的服务器不会自动拿到新数据；仓库保持每小时定时同步，服务器按需运行 `update-data`（见下文）再恢复/应用规则。下载失败、校验失败或过期/回退的数据不会替换已有运行时数据。`metadata.json` 的时间仅表示成功抓取并验证的时间，不代表上游实时定位。
 
 ## 常用 ASN 快捷选项
 
@@ -166,7 +190,7 @@ python3 tools/prepare_country_data.py
 
 Wave 预设按示例 IP `208.76.154.155` 核实：RIPEstat 返回宣告网络 `AS11404`、路由 `208.76.152.0/22`，随包 AS11404 数据覆盖该 IP。这里允许整个 Wave ASN，不能据此识别所有 Blossom 产品。
 
-HE 预设包含 **AS6939 宣告的 IPv4 前缀**，范围大于 Tunnel Broker 服务端。它不代表 HE 的全部下游网络，也不会放行 `2001:470::/32` 等 IPv6 隧道用户地址。本项目尚未提供 IPv6 ASN/国家白名单；如果服务器业务依赖 HE IPv6 隧道，开启下述国家限制会拒绝新的 IPv6 业务连接。
+HE 预设包含 **AS6939 宣告的 IPv4 前缀**，范围大于 Tunnel Broker 服务端。它不代表 HE 的全部下游网络，也不会放行 `2001:470::/32` 等 IPv6 隧道用户地址。普通 ASN 预设仍只处理 IPv4；IPv6 国家限制使用国家库，Cloudflare 专用开关额外支持 AS13335 双栈。若业务依赖 HE IPv6，需要确保该来源在已选国家库或其他明确配置中。
 
 这些是常用主 ASN 快捷项，不代表相应品牌旗下的全部网络。目标 IP 如果由其他 ASN 宣告，仍需在“手动输入其他 ASN”中补充。内置项及其 IPv4 前缀由 `data/asn/presets.tsv` 和 GitHub Actions 定时更新；启动校验会要求表中的每个 ASN 都存在对应前缀文件，避免选完后才临时联网。
 
@@ -214,7 +238,7 @@ allow:1.2.3.4,deny:5.6.7.8
 
 默认整机托管本机服务和 DNAT/端口转发类入站 `FORWARD` 流量，不托管 `OUTPUT`，也不会拦截普通出站转发。如果你的转发都由 [Sagit-chu/flvx](https://github.com/Sagit-chu/flvx) 的 nftables 模式管理，flvx 转发端口会自动受同一白名单保护。本脚本在 nft 后端下只创建 `table inet china_region_whitelist`，不会删除或重写 flvx 使用的 `table inet flvx`。
 
-nftables 本身没有“国家等于 CN”的内置匹配，国家/省份/ASN 白名单最终都需要转换成 IPv4 CIDR set。nft 后端会用单次 `nft -f` 批量加载整张表，并在写入前去掉已被大网段覆盖的小网段，避免逐条 `nft add element` 造成的慢速导入和 interval overlap。
+nftables 本身没有“国家等于 CN”的内置匹配，国家/省份/ASN 白名单最终都需要转换成 IPv4 CIDR set。nft 后端会用单次 `nft -f` 批量加载整张表，并在写入前去掉已被大网段覆盖的小网段，避免逐条 `nft add element` 造成的慢速导入和 interval overlap。nft 表替换使用单个原子事务，规则校验失败时保留旧表。
 
 键盘界面可以直接编辑入站托管范围。无 TTY 文本模式下，如果只想限制本机服务、不托管 DNAT 入站转发，可以设置 `CN_FORWARD_MODE_DEFAULT=none`；如果只想托管指定接口上的 DNAT 入站转发，可以设置 `CN_FORWARD_MODE_DEFAULT=selected CN_FORWARD_IFACES_DEFAULT="tun0 wg0"`。
 
@@ -270,7 +294,7 @@ bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/GHUNLIL
 
 ```bash
 python3 -m unittest discover -s tests -v
-bash -n install.sh bootstrap.sh tools/ui_lib.sh tools/firewall_lib.sh tools/country_lib.sh
+bash -n install.sh bootstrap.sh tools/*.sh
 # Linux 上使用全新网络命名空间验证实际规则，绝不在主机网络中执行测试
 sudo unshare --net bash tests/test_firewall_netns.sh
 ```

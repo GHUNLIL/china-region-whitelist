@@ -21,10 +21,12 @@ class MainlandIPv6Tests(unittest.TestCase):
                 self.assertIn('hash:net family inet6', r.stdout)
                 self.assertLess(r.stdout.index('--match-set cn_region_whitelist_country6 src -j ACCEPT'), r.stdout.index('ip6tables -A CN_COUNTRY_V6 -j REJECT'))
 
-    def test_no_cn_does_not_enable_ipv6(self):
+    def test_jp_has_its_own_ipv6_country_data(self):
         r = run_firewall_lib("CN_FIREWALL_BACKEND=nft CN_ALLOWED_COUNTRIES=JP cn_render_apply_commands '' all '' '' '' CN")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn('country_allowed_v6', r.stdout)
+        self.assertIn('country_allowed_v6', r.stdout)
+        self.assertIn('2406:da00::/28', r.stdout)
+        self.assertNotIn('240e::/18', r.stdout)
         self.assertIn('meta nfproto ipv6 reject', r.stdout)
 
     def test_bad_ipv6_data_stops_before_firewall_output(self):

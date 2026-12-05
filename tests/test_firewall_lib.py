@@ -580,7 +580,8 @@ class FirewallLibTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("nft delete table inet china_region_whitelist", result.stdout)
+        self.assertIn("add table inet china_region_whitelist\ndelete table inet china_region_whitelist", result.stdout)
+        self.assertNotIn("nft delete table", result.stdout)
         self.assertIn("nft -f - <<'NFT'", result.stdout)
         self.assertIn("table inet china_region_whitelist {", result.stdout)
         self.assertIn("set allowed_v4 {", result.stdout)

@@ -31,6 +31,7 @@ CN_ASN_BASE_URL="${CN_ASN_BASE_URL:-https://raw.githubusercontent.com/ipverse/as
 CN_ASN_CACHE_DIR="${CN_ASN_CACHE_DIR:-${CN_RUNTIME_DIR}/asn}"
 
 source "${CN_ROOT}/tools/country_lib.sh"
+source "${CN_ROOT}/tools/cloudflare_lib.sh"
 
 cn_set_data_dir() {
   local output_dir="$1"
@@ -96,12 +97,17 @@ cn_effective_firewall_backend() {
 }
 
 cn_use_runtime_data_if_available() {
-  if cn_validate_prebuilt_data_dir "${CN_RUNTIME_DIR}/data" >/dev/null 2>&1 \
-    && [[ "${CN_RUNTIME_DIR}/data/regions.json" -nt "${DATA_DIR}/regions.json" ]]; then
-    cn_set_data_dir "${CN_RUNTIME_DIR}"
-    return 0
+  cn_validate_prebuilt_data_dir "${CN_RUNTIME_DIR}/data" >/dev/null 2>&1 || return 1
+  if [[ -s "${CN_RUNTIME_DIR}/data/updated-at" && -s "${DATA_DIR}/updated-at" ]]; then
+    local runtime_stamp bundle_stamp
+    runtime_stamp="$(cat "${CN_RUNTIME_DIR}/data/updated-at")"
+    bundle_stamp="$(cat "${DATA_DIR}/updated-at")"
+    [[ "${runtime_stamp}" =~ ^[0-9]{10}$ && "${bundle_stamp}" =~ ^[0-9]{10}$ ]] || return 1
+    (( runtime_stamp > bundle_stamp )) || return 1
+  else
+    [[ "${CN_RUNTIME_DIR}/data/regions.json" -nt "${DATA_DIR}/regions.json" ]] || return 1
   fi
-  return 1
+  cn_set_data_dir "${CN_RUNTIME_DIR}"
 }
 
 cn_download_repo_archive() {
@@ -136,6 +142,16 @@ cn_validate_prebuilt_data_dir() {
     return 1
   fi
 
+  [[ -s "${data_dir}/countries6.tsv" ]] || { echo '缺少 IPv6 国家索引' >&2; return 1; }
+  local v6_code _v6_name
+  while IFS=$'\t' read -r v6_code _v6_name; do
+    [[ "${v6_code}" =~ ^[A-Z]{2}$ ]] || continue
+    cn_read_ipv6_file "${data_dir}/country6/${v6_code}.txt" >/dev/null || return 1
+  done < "${data_dir}/countries6.tsv"
+  (DATA_DIR="${data_dir}"; CN_ALLOW_CLOUDFLARE=1; cn_cloudflare_cidrs 4 >/dev/null && cn_cloudflare_cidrs 6 >/dev/null) || return 1
+  if [[ -s "${data_dir}/SHA256SUMS" ]]; then
+    cn_verify_data_manifest "${data_dir}" || return 1
+  fi
   local country_code _country_name
   [[ -s "${data_dir}/countries.tsv" ]] || { echo "缺少 countries.tsv" >&2; return 1; }
   while IFS=$'\t' read -r country_code _country_name; do
@@ -175,16 +191,23 @@ cn_update_runtime_data() {
   status=0
 
   (
-    set -e
-    mkdir -p "${source_dir}"
-    cn_download_repo_archive "${archive_path}"
-    tar -xzf "${archive_path}" --strip-components=1 -C "${source_dir}"
-    cn_validate_prebuilt_data_dir "${source_dir}/data"
-    rm -rf "${next_data}"
-    cp -a "${source_dir}/data" "${next_data}"
-    cn_validate_prebuilt_data_dir "${next_data}"
-    rm -rf "${CN_RUNTIME_DIR}/data"
-    mv "${next_data}" "${CN_RUNTIME_DIR}/data"
+    mkdir -p "${source_dir}" || exit 1
+    cn_download_repo_archive "${archive_path}" || exit 1
+    tar -xzf "${archive_path}" --strip-components=1 -C "${source_dir}" || exit 1
+    [[ -s "${source_dir}/data/SHA256SUMS" ]] || exit 1
+    cn_validate_prebuilt_data_dir "${source_dir}/data" || exit 1
+    cn_validate_download_freshness "${source_dir}/data" || exit 1
+    rm -rf "${next_data}" || exit 1
+    cp -a "${source_dir}/data" "${next_data}" || exit 1
+    cn_validate_prebuilt_data_dir "${next_data}" || exit 1
+    rm -rf "${CN_RUNTIME_DIR}/data.previous" || exit 1
+    if [[ -e "${CN_RUNTIME_DIR}/data" ]]; then
+      mv "${CN_RUNTIME_DIR}/data" "${CN_RUNTIME_DIR}/data.previous" || exit 1
+    fi
+    if ! mv "${next_data}" "${CN_RUNTIME_DIR}/data"; then
+      mv "${CN_RUNTIME_DIR}/data.previous" "${CN_RUNTIME_DIR}/data" || true
+      exit 1
+    fi
   ) || status=$?
 
   rm -rf "${work_dir}" "${next_data}"
@@ -1142,6 +1165,10 @@ cn_render_apply_commands_iptables() {
   cn_validate_global_ip_rules "${CN_GLOBAL_IP_RULES}" || return 1
   cn_validate_port_exceptions "${CN_PORT_EXCEPTIONS}" || return 1
 
+  cn_validate_cloudflare || return 1
+  local cloudflare_cidrs cloudflare_ipv6_cidrs
+  cloudflare_cidrs="$(cn_cloudflare_cidrs 4)" || return 1
+  cloudflare_ipv6_cidrs="$(cn_cloudflare_cidrs 6)" || return 1
   local country_cidrs country_ipv6_cidrs
   country_cidrs="$(cn_country_gate_cidrs)" || return 1
   country_ipv6_cidrs="$(cn_country_gate_ipv6_cidrs)" || return 1
@@ -1171,6 +1198,7 @@ cn_render_apply_commands_iptables() {
   if [[ -n "${CN_ALLOWED_COUNTRIES}" ]]; then
     cn_render_iptables_set_from_cidrs "${CN_SET_NAME}_country" "${country_cidrs}"
   fi
+  cn_render_cloudflare_ipset 4
   cn_render_country_ipv6_guard "${forward_mode}" "${forward_ifaces}"
   cn_for_each_port_policy "${port_policies}" cn_render_iptables_port_policy_set
   cn_render_iptables_global_ip_sets
@@ -1194,6 +1222,7 @@ cn_render_apply_commands_iptables() {
   fi
   printf 'iptables -A %s -i lo -j ACCEPT\n' "${CN_CHAIN_NAME}"
   printf 'iptables -A %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' "${CN_CHAIN_NAME}"
+  cn_render_iptables_cloudflare 4 "${CN_CHAIN_NAME}"
   if [[ -n "${CN_ALLOWED_COUNTRIES}" ]]; then
     printf 'iptables -A %s -m set ! --match-set %s_country src -j REJECT\n' "${CN_CHAIN_NAME}" "${CN_SET_NAME}"
   fi
@@ -1258,6 +1287,10 @@ cn_render_apply_commands_nft() {
   cn_validate_global_ip_rules "${CN_GLOBAL_IP_RULES}" || return 1
   cn_validate_port_exceptions "${CN_PORT_EXCEPTIONS}" || return 1
 
+  cn_validate_cloudflare || return 1
+  local cloudflare_cidrs cloudflare_ipv6_cidrs
+  cloudflare_cidrs="$(cn_cloudflare_cidrs 4)" || return 1
+  cloudflare_ipv6_cidrs="$(cn_cloudflare_cidrs 6)" || return 1
   local country_cidrs country_ipv6_cidrs
   country_cidrs="$(cn_country_gate_cidrs)" || return 1
   country_ipv6_cidrs="$(cn_country_gate_ipv6_cidrs)" || return 1
@@ -1285,8 +1318,8 @@ cn_render_apply_commands_nft() {
   fi
   cidrs="$(cn_normalize_ipv4_cidrs_for_nft <<<"${cidrs}")"
 
-  printf 'nft delete table inet %s 2>/dev/null || true\n' "${CN_NFT_TABLE}"
   printf "nft -f - <<'NFT'\n"
+  printf 'add table inet %s\ndelete table inet %s\n' "${CN_NFT_TABLE}" "${CN_NFT_TABLE}"
   printf 'table inet %s {\n' "${CN_NFT_TABLE}"
   cn_render_nft_ip_set_definition "${CN_NFT_SET_NAME}" "${cidrs}" "  "
   if [[ -n "${CN_ALLOWED_COUNTRIES}" ]]; then
@@ -1295,6 +1328,10 @@ cn_render_apply_commands_nft() {
   fi
   if [[ -n "${country_ipv6_cidrs}" ]]; then
     cn_render_nft_ip_set_definition country_allowed_v6 "${country_ipv6_cidrs}" "  " ipv6_addr
+  fi
+  if [[ "${CN_ALLOW_CLOUDFLARE}" == 1 ]]; then
+    cn_render_nft_ip_set_definition cloudflare_v4 "${cloudflare_cidrs}" "  "
+    cn_render_nft_ip_set_definition cloudflare_v6 "${cloudflare_ipv6_cidrs}" "  " ipv6_addr
   fi
   cn_for_each_port_policy "${port_policies}" cn_render_nft_port_policy_sets
   cn_render_nft_global_ip_sets
@@ -1396,7 +1433,7 @@ cn_render_clear_commands() {
       printf 'iptables -F %s 2>/dev/null || true\n' "${CN_CHAIN_NAME}"
       printf 'iptables -X %s 2>/dev/null || true\n' "${CN_CHAIN_NAME}"
       # shellcheck disable=SC2016
-      printf 'ipset list -name 2>/dev/null | awk '\''$0 == "%s" || $0 ~ /^%s_(country|port_[0-9]+|g[ad]|e[0-9]+(ia|id|aa|ad))$/ { print "ipset destroy " $0 " 2>/dev/null || true" }'\'' | sh\n' "${CN_SET_NAME}" "${CN_SET_NAME}"
+      printf 'ipset list -name 2>/dev/null | awk '\''$0 == "%s" || $0 ~ /^%s_(country|cf[46]|port_[0-9]+|g[ad]|e[0-9]+(ia|id|aa|ad))$/ { print "ipset destroy " $0 " 2>/dev/null || true" }'\'' | sh\n' "${CN_SET_NAME}" "${CN_SET_NAME}"
       ;;
   esac
 }
@@ -1412,7 +1449,7 @@ cn_render_best_effort_clear_commands() {
   printf 'fi\n'
   printf 'if command -v ipset >/dev/null 2>&1; then\n'
   # shellcheck disable=SC2016
-  printf 'ipset list -name 2>/dev/null | awk '\''$0 == "%s" || $0 ~ /^%s_(country|port_[0-9]+|g[ad]|e[0-9]+(ia|id|aa|ad))$/ { print "ipset destroy " $0 " 2>/dev/null || true" }'\'' | sh\n' "${CN_SET_NAME}" "${CN_SET_NAME}"
+  printf 'ipset list -name 2>/dev/null | awk '\''$0 == "%s" || $0 ~ /^%s_(country|cf[46]|port_[0-9]+|g[ad]|e[0-9]+(ia|id|aa|ad))$/ { print "ipset destroy " $0 " 2>/dev/null || true" }'\'' | sh\n' "${CN_SET_NAME}" "${CN_SET_NAME}"
   printf 'fi\n'
 }
 
@@ -1442,6 +1479,7 @@ cn_save_config() {
   mkdir -p "$(dirname "${CN_CONFIG_FILE}")"
   {
     echo "# Generated by china-region-whitelist. CN_CODES may contain CN or province codes."
+    printf 'CN_ALLOW_CLOUDFLARE=%q\n' "${CN_ALLOW_CLOUDFLARE}"
     printf 'CN_ALLOWED_COUNTRIES=%q\n' "${CN_ALLOWED_COUNTRIES}"
     printf 'CN_CODES="%s"\n' "${codes[*]}"
     printf 'CN_ASNS="%s"\n' "${asns}"
@@ -1466,6 +1504,7 @@ cn_source_config() {
 
   # shellcheck disable=SC1090
   CN_ALLOWED_COUNTRIES=""
+  CN_ALLOW_CLOUDFLARE=0
   source "${CN_CONFIG_FILE}"
 }
 
@@ -1579,11 +1618,14 @@ cn_disable_systemd_service() {
 cn_show_persistence_status() {
   echo
   echo "== persistence =="
+  cn_use_runtime_data_if_available || true
+  if [[ -r "${DATA_DIR}/metadata.json" ]]; then cat "${DATA_DIR}/metadata.json"; fi
   if [[ -r "${CN_CONFIG_FILE}" ]]; then
     echo "config: ${CN_CONFIG_FILE}"
     # shellcheck disable=SC1090
     source "${CN_CONFIG_FILE}"
     echo "regions: ${CN_CODES:-未配置}"
+    echo "Cloudflare AS13335 (all ports, IPv4/IPv6): ${CN_ALLOW_CLOUDFLARE:-0}"
     echo "country restriction: ${CN_ALLOWED_COUNTRIES:-未启用}"
     echo "asns: ${CN_ASNS:-未配置}"
     echo "port policies: ${CN_PORT_POLICIES:-未配置}"
@@ -1656,7 +1698,7 @@ cn_require_commands() {
     nft) required_commands=(nft) ;;
     iptables)
       required_commands=(iptables ipset)
-      [[ -z "${CN_ALLOWED_COUNTRIES}" ]] || required_commands+=(ip6tables)
+      [[ -z "${CN_ALLOWED_COUNTRIES}" && "${CN_ALLOW_CLOUDFLARE}" == 0 ]] || required_commands+=(ip6tables)
       ;;
   esac
 

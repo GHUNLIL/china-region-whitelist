@@ -138,7 +138,7 @@ restore_rules offline
         result = run_firewall_lib('cn_render_best_effort_clear_commands')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('ip6tables -X CN_COUNTRY_V6', result.stdout)
-        self.assertIn('(country|port_', result.stdout)
+        self.assertIn('(country|cf[46]|port_', result.stdout)
         result = run_firewall_lib("CN_FIREWALL_BACKEND=iptables cn_render_apply_commands '' all '' '' '' CN")
         self.assertNotIn('ip6tables -I INPUT', result.stdout)
         self.assertIn('ip6tables -X CN_COUNTRY_V6', result.stdout)

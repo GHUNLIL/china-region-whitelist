@@ -5,12 +5,17 @@ on:
     - cron: "17 * * * *"
   workflow_dispatch:
 
+concurrency:
+  group: ip-data-update
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 jobs:
   update-data:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,26 +25,16 @@ jobs:
         run: python tools/prepare_data.py --refresh-index --force
       - name: Refresh bundled country data
         run: python tools/prepare_country_data.py
-      - name: Refresh mainland IPv6 data
+      - name: Refresh worldwide IPv6 data
         run: python tools/prepare_ipv6_data.py
+      - name: Refresh Cloudflare AS13335 IPv4 and IPv6
+        run: python tools/prepare_cloudflare_data.py
       - name: Refresh bundled ASN data
-        run: |
-          mkdir -p data/asn
-          while IFS=$'\t' read -r raw_asn _provider _description; do
-            [[ "${raw_asn}" =~ ^AS[0-9]+$ ]] || continue
-            asn="${raw_asn#AS}"
-            curl -fsSL --connect-timeout 20 --retry 2 --retry-delay 1 \
-              "https://raw.githubusercontent.com/ipverse/as-ip-blocks/master/as/${asn}/ipv4-aggregated.txt" \
-              -o "data/asn/${raw_asn}.txt.new"
-            if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' "data/asn/${raw_asn}.txt.new"; then
-              echo "No IPv4 prefixes downloaded for ${raw_asn}; keeping bundled copy." >&2
-              rm -f "data/asn/${raw_asn}.txt.new"
-              exit 1
-            fi
-            mv "data/asn/${raw_asn}.txt.new" "data/asn/${raw_asn}.txt"
-          done < data/asn/presets.tsv
+        run: python tools/prepare_asn_data.py
       - name: Refresh three-carrier home broadband data
         run: bash tools/prepare_home_broadband_data.sh
+      - name: Validate and timestamp the complete data bundle
+        run: python tools/data_manifest.py
       - name: Validate
         run: |
           python -m unittest discover -s tests -v
@@ -53,6 +48,7 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/cncity.md data/regions.json data/regions.tsv data/countries.tsv data/regions data/country data/country6 data/asn data/carriers
+          git add data/
           git commit -m "Update bundled IP data"
+          git pull --rebase origin main
           git push

@@ -19,7 +19,7 @@ NAMES = {'CN': '中国大陆', 'HK': '中国香港', 'MO': '中国澳门', 'TW':
          'DE': '德国', 'FR': '法国', 'CA': '加拿大', 'AU': '澳大利亚', 'RU': '俄罗斯'}
 
 
-def parse_archive(payload):
+def parse_archive(payload, version=4):
     countries = {}
     with tarfile.open(fileobj=io.BytesIO(payload), mode='r:gz') as archive:
         for member in archive:
@@ -35,8 +35,8 @@ def parse_archive(payload):
                 if not line or line.startswith('#'):
                     continue
                 network = ipaddress.ip_network(line)
-                if network.version != 4 or network.prefixlen == 0:
-                    raise ValueError(f'Invalid country IPv4 prefix: {line}')
+                if network.version != version or network.prefixlen == 0 or (version == 6 and not network.subnet_of(ipaddress.ip_network('2000::/3'))):
+                    raise ValueError(f'Invalid country IPv{version} prefix: {line}')
                 networks.append(network)
             if networks:
                 countries[name[:2].upper()] = list(ipaddress.collapse_addresses(networks))

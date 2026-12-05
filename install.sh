@@ -23,6 +23,8 @@ usage() {
                          使用上次保存的省份配置重新应用规则
   ./install.sh update-data
                          从 GitHub 同步最新预制 IP 数据到 /var/lib/china-region-whitelist
+  ./install.sh apply --allow-cloudflare   # AS13335 IPv4/IPv6，全端口例外
+  ./install.sh apply --no-cloudflare      # 关闭 Cloudflare 例外
   ./install.sh update-asn
                          重新同步已保存的 ASN 白名单并恢复规则
   ./install.sh status    查看当前托管规则和开机恢复状态
@@ -920,13 +922,14 @@ config_editor_title() {
 
 全局白名单：${codes_text}
 国家限制：${CN_ALLOWED_COUNTRIES:-未启用}
+Cloudflare AS13335 全端口例外：${CN_ALLOW_CLOUDFLARE}
 全局 ASN：${asns_text}
 托管范围：${forward_text}
 全局单 IP：${global_ip_text}
 端口白名单：${ports_text}
 端口 IP/ASN 例外：${port_exception_text}
 
-优先级：国家限制（启用时） > 端口+单 IP > 端口+ASN > 端口白名单 > 全局单 IP > 全局白名单。
+优先级：Cloudflare AS13335 全端口例外（启用时） > 国家限制（启用时） > 端口+单 IP > 端口+ASN > 端口白名单 > 全局单 IP > 全局白名单。
 EOF
 }
 
@@ -943,6 +946,7 @@ show_config_visual() {
   else
     printf '全局 ASN：未配置\n' >&2
   fi
+  printf 'Cloudflare AS13335 全端口例外：%s\n' "${CN_ALLOW_CLOUDFLARE}" >&2
   printf '国家限制：%s\n' "${CN_ALLOWED_COUNTRIES:-未启用}" >&2
   printf '托管范围：%s\n' "$(forward_scope_summary "${CONFIG_FORWARD_MODE}" "${CONFIG_FORWARD_IFACES[@]}")" >&2
   printf '全局单 IP 允许/屏蔽：%s\n' "${CONFIG_GLOBAL_IP_RULES:-未配置}" >&2
@@ -956,7 +960,7 @@ show_config_visual() {
     printf '端口白名单：未配置\n' >&2
   fi
   printf '端口 IP/ASN 例外：%s\n' "${CONFIG_PORT_EXCEPTIONS:-未配置}" >&2
-  printf '\n优先级：国家限制（启用时） > 端口+单 IP > 端口+ASN > 端口白名单 > 全局单 IP > 全局白名单。\n' >&2
+  printf '\n优先级：Cloudflare AS13335 全端口例外（启用时） > 国家限制（启用时） > 端口+单 IP > 端口+ASN > 端口白名单 > 全局单 IP > 全局白名单。\n' >&2
   pause_visual
 }
 
@@ -1049,6 +1053,7 @@ load_saved_config_into_editor() {
   CN_ALLOWED_COUNTRIES=""
   [[ -r "${CN_CONFIG_FILE}" ]] || return 0
   CN_ALLOWED_COUNTRIES="$(cn_source_config; printf '%s' "${CN_ALLOWED_COUNTRIES}")"
+  CN_ALLOW_CLOUDFLARE="$(cn_source_config; printf '%s' "${CN_ALLOW_CLOUDFLARE}")"
 
   while IFS= read -r item; do
     [[ -n "${item}" ]] && CONFIG_CODES+=("${item}")
@@ -1118,10 +1123,10 @@ maintenance_menu_visual() {
   done
 }
 
-# Country restriction is a mandatory gate ahead of all allow exceptions.
+# Country gate follows only the explicitly enabled Cloudflare exception.
 edit_country_access_visual() {
   local countries input
-  visual_single_select "国家访问限制（已建立连接保留；新 IPv6 业务连接拒绝）" \
+  visual_single_select "国家访问限制（IPv4/IPv6 国家库；已建立连接保留）" \
     "一键屏蔽国外网络（仅允许中国大陆 CN）" "cn" \
     "仅允许指定国家/地区（可多选）" "select" \
     "关闭国家限制，使用普通白名单" "off" \
@@ -1147,6 +1152,17 @@ edit_country_access_visual() {
   read -r -a CONFIG_CODES <<<"${countries}"
 }
 
+edit_cloudflare_visual() {
+  visual_single_select "Cloudflare AS13335：当前 ${CN_ALLOW_CLOUDFLARE}。开启后，双栈来源可访问托管范围内全部端口，优先于国家/端口/IP 限制。" \
+    "允许 AS13335 全端口访问" "on" \
+    "关闭 Cloudflare 特殊放行（按普通规则判断）" "off" \
+    "返回，不修改" "back"
+  case "${VISUAL_SELECTED_VALUE}" in
+    on) CN_ALLOW_CLOUDFLARE=1 ;;
+    off) CN_ALLOW_CLOUDFLARE=0 ;;
+  esac
+}
+
 interactive_config_editor() {
   local dry_run="${1:-0}"
   CONFIG_CODES=()
@@ -1169,6 +1185,7 @@ interactive_config_editor() {
     visual_single_select \
       "${title}" \
       "国家访问限制（一键屏蔽国外/指定国家）" "country_access" \
+      "Cloudflare AS13335 全端口放行（IPv4/IPv6）" "cloudflare" \
       "编辑默认白名单（国家/家宽/省份）" "edit_global" \
       "编辑 ASN 白名单（常用预设/自定义）" "edit_asn" \
       "编辑入站托管范围" "edit_forward" \
@@ -1179,6 +1196,7 @@ interactive_config_editor() {
       "${done_label}" "done"
     case "${VISUAL_SELECTED_VALUE}" in
       country_access) edit_country_access_visual ;;
+      cloudflare) edit_cloudflare_visual ;;
       edit_global)
         edit_global_codes_visual
         ;;
@@ -1380,6 +1398,11 @@ parse_update_mode() {
         COUNTRY_PRESET_INPUT="${arg#*=}"
         [[ -n "${COUNTRY_PRESET_INPUT}" ]] || { echo '国家列表不能为空。' >&2; exit 2; }
         ;;
+      --allow-cloudflare|--no-cloudflare)
+        [[ "${command:-apply}" == apply || "${command:-apply}" == dry-run ]] || { echo 'Cloudflare 选项仅用于 apply/dry-run。' >&2; exit 2; }
+        CLOUDFLARE_PRESET=0
+        [[ "${arg}" != --allow-cloudflare ]] || CLOUDFLARE_PRESET=1
+        ;;
       --update) UPDATE_MODE="required" ;;
       --offline|--no-update) UPDATE_MODE="offline" ;;
       --update-optional) UPDATE_MODE="optional" ;;
@@ -1406,6 +1429,7 @@ prepare_data_for_mode() {
         echo "启动预载：正在拉取完整预制数据包（全国、省份、家宽和全部内置 ASN）..." >&2
         if ! cn_update_runtime_data; then
           echo "同步 GitHub 预制数据失败，将使用本机完整数据包继续。" >&2
+          cn_use_runtime_data_if_available || true
         fi
       fi
       ;;
@@ -1455,6 +1479,8 @@ run_apply_or_dry_run() {
     interactive_select_forward_interfaces
   fi
 
+  [[ -z "${CLOUDFLARE_PRESET:-}" ]] || CN_ALLOW_CLOUDFLARE="${CLOUDFLARE_PRESET}"
+  cn_validate_cloudflare
   selected_codes=()
   if ((${#SELECTED_CODES[@]} > 0)); then
     selected_codes=("${SELECTED_CODES[@]}")
@@ -1490,6 +1516,7 @@ run_apply_or_dry_run() {
   client_ip="$(confirm_client_ip "$(cn_detect_ssh_client_ip)")"
 
   final_summary="国家限制：${CN_ALLOWED_COUNTRIES:-未启用}
+Cloudflare AS13335 全端口例外：${CN_ALLOW_CLOUDFLARE}
 默认白名单：$(codes_detail "${selected_codes[@]}")
 ASN 白名单：${selected_asns_text:-未配置}
 托管范围：$(forward_scope_summary "${selected_forward_mode}" "${selected_forward_ifaces[@]}")
@@ -1499,7 +1526,7 @@ ASN 白名单：${selected_asns_text:-未配置}
 SSH 临时白名单：${client_ip:-未加入}
 防火墙后端：$(cn_effective_firewall_backend)"
   if [[ -n "${CN_ALLOWED_COUNTRIES}" ]]; then
-    final_summary+=$'\n国家限制优先于所有 ASN/IP/端口允许规则，SSH 临时 IP 也不能绕过。\n新的 IPv6 业务连接将被拒绝；已建立连接及必要 ICMPv6 保留。'
+    final_summary+=$'\n除显式 Cloudflare 例外外，国家限制优先于 ASN/IP/端口允许规则，SSH 临时 IP 也不能绕过。\nIPv6 按所选国家库放行，未匹配来源拒绝；IPv4 省份和 ASN 规则不适用于 IPv6。'
   fi
   printf '\n配置预览\n\n%s\n\n' "${final_summary}"
 
@@ -1662,6 +1689,7 @@ main() {
   local command="${1:-apply}"
   local startup_update_mode="optional"
   COUNTRY_PRESET_INPUT=""
+  CLOUDFLARE_PRESET=""
   shift || true
   if [[ "${CN_BOOTSTRAP_DATA_READY:-0}" == "1" ]]; then
     startup_update_mode="offline"

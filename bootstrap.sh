@@ -108,6 +108,11 @@ validate_project_bundle() {
     "${source_dir}/tools/firewall_lib.sh" \
     "${source_dir}/tools/ui_lib.sh" \
     "${source_dir}/tools/country_lib.sh" \
+    "${source_dir}/tools/cloudflare_lib.sh" \
+    "${data_dir}/countries6.tsv" \
+    "${data_dir}/cloudflare/ipv4.txt" \
+    "${data_dir}/cloudflare/ipv6.txt" \
+    "${data_dir}/SHA256SUMS" \
     "${data_dir}/countries.tsv" \
     "${data_dir}/regions.json" \
     "${data_dir}/regions.tsv" \
@@ -121,6 +126,8 @@ validate_project_bundle() {
       return 1
     fi
   done
+
+  (source "${source_dir}/tools/firewall_lib.sh"; cn_validate_prebuilt_data_dir "${data_dir}" && DATA_DIR="${INSTALL_DIR}/data" cn_validate_download_freshness "${data_dir}") || return 1
 
   local country_code _country_name
   while IFS=$'\t' read -r country_code _country_name; do
