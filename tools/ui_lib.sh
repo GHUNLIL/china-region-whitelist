@@ -126,13 +126,26 @@ visual_multi_select() {
     shift 2
   done
 
-  local current=0
+  local current=0 rows=24 page_size first end total="${#labels[@]}"
   local key selected_count i cursor mark
+  if [[ -t 2 ]]; then
+    read -r rows _ < <(stty size 2>/dev/null </dev/tty) || rows=24
+  fi
+  [[ "$rows" =~ ^[1-9][0-9]*$ ]] || rows=24
+  page_size=$((rows - 8))
+  ((page_size >= 1)) || page_size=1
+  ((page_size <= 18)) || page_size=18
   while true; do
+    first=$((current / page_size * page_size))
+    end=$((first + page_size))
+    ((end <= total)) || end=$total
     visual_clear_screen
     printf '%s\n' "${title}" >&2
-    printf '上/下键移动，空格勾选，回车保存。A 全选，C 清空，Esc/Q 取消。\n\n' >&2
-    for ((i = 0; i < ${#labels[@]}; i++)); do
+    printf '上/下键移动，空格勾选，回车保存选择，A 全选，C 清空，Esc/Q 取消。\n' >&2
+    if ((total > page_size)); then
+      printf '第 %d–%d 项，共 %d 项。N 下一页，P 上一页。\n' "$((first+1))" "$end" "$total" >&2
+    fi
+    for ((i = first; i < end; i++)); do
       cursor=" "
       [[ "${i}" -eq "${current}" ]] && cursor=">"
       mark="[ ]"
@@ -142,6 +155,12 @@ visual_multi_select() {
 
     key="$(visual_read_key)"
     case "${key}" in
+      n|N)
+        current=$((end < total ? end : 0))
+        ;;
+      p|P)
+        current=$((first > 0 ? first - page_size : (total - 1) / page_size * page_size))
+        ;;
       $'\x1b[A'|k|K)
         current=$(((current + ${#labels[@]} - 1) % ${#labels[@]}))
         ;;

@@ -416,14 +416,25 @@ cn_collect_asn_cidrs() {
     asn="$(cn_normalize_asn "${raw_asn}")" || return 1
     bundled_file="${CN_BUNDLED_ASN_DIR}/AS${asn}.txt"
     if [[ "${CN_ASN_FORCE_UPDATE:-0}" != "1" && -s "${bundled_file}" ]]; then
-      awk 'NF && $0 !~ /^#/ && $0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {print $0}' "${bundled_file}"
-      continue
+      file="${bundled_file}"
+    else
+      file="${CN_ASN_CACHE_DIR}/AS${asn}.txt"
+      if [[ ! -s "${file}" || "${CN_ASN_FORCE_UPDATE:-0}" == "1" ]]; then
+        cn_download_asn_prefixes "${asn}" "${file}" || return 1
+      fi
     fi
-    file="${CN_ASN_CACHE_DIR}/AS${asn}.txt"
-    if [[ ! -s "${file}" || "${CN_ASN_FORCE_UPDATE:-0}" == "1" ]]; then
-      cn_download_asn_prefixes "${asn}" "${file}" || return 1
-    fi
-    awk 'NF && $0 !~ /^#/ && $0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {print $0}' "${file}"
+    # An ASN can bypass the country gate, so reject empty or unsafe lists.
+    awk '
+      /^[[:space:]]*#/ || /^[[:space:]]*$/ {next}
+      {
+        sub(/[[:space:]]+$/, "")
+        if (split($0,p,"/")!=2 || p[2]!~/^[0-9]+$/ || p[2]<1 || p[2]>32 ||
+            split(p[1],a,".")!=4) exit 1
+        for(i=1;i<=4;i++) if(a[i]!~/^[0-9]+$/ || a[i]>255) exit 1
+        print; count++
+      }
+      END {if (!count) exit 1}
+    ' "${file}" || { echo "AS${asn} 的 IPv4 前缀为空或格式错误。" >&2; return 1; }
   done
 }
 
@@ -1169,7 +1180,7 @@ cn_render_apply_commands_iptables() {
   local cloudflare_cidrs cloudflare_ipv6_cidrs
   cloudflare_cidrs="$(cn_cloudflare_cidrs 4)" || return 1
   cloudflare_ipv6_cidrs="$(cn_cloudflare_cidrs 6)" || return 1
-  local country_cidrs country_ipv6_cidrs
+  local country_cidrs country_ipv6_cidrs asn_gate_enabled=0
   country_cidrs="$(cn_country_gate_cidrs)" || return 1
   country_ipv6_cidrs="$(cn_country_gate_ipv6_cidrs)" || return 1
   local cidrs cidr
@@ -1203,6 +1214,7 @@ cn_render_apply_commands_iptables() {
   cn_for_each_port_policy "${port_policies}" cn_render_iptables_port_policy_set
   cn_render_iptables_global_ip_sets
   cn_for_each_port_exception "${CN_PORT_EXCEPTIONS}" cn_render_iptables_port_exception_sets
+  cn_render_asn_gate iptables "$asns" "$port_policies" || return 1
 
   printf 'iptables -N %s 2>/dev/null || true\n' "${CN_CHAIN_NAME}"
   cn_remove_jump_command INPUT
@@ -1224,7 +1236,11 @@ cn_render_apply_commands_iptables() {
   printf 'iptables -A %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' "${CN_CHAIN_NAME}"
   cn_render_iptables_cloudflare 4 "${CN_CHAIN_NAME}"
   if [[ -n "${CN_ALLOWED_COUNTRIES}" ]]; then
-    printf 'iptables -A %s -m set ! --match-set %s_country src -j REJECT\n' "${CN_CHAIN_NAME}" "${CN_SET_NAME}"
+    if [[ "$asn_gate_enabled" == 1 ]]; then
+      printf 'iptables -A %s -j CN_ASN_GATE\n' "$CN_CHAIN_NAME"
+    else
+      printf 'iptables -A %s -m set ! --match-set %s_country src -j REJECT\n' "$CN_CHAIN_NAME" "$CN_SET_NAME"
+    fi
   fi
   cn_for_each_port_exception "${CN_PORT_EXCEPTIONS}" cn_render_iptables_port_exception_rules
   cn_for_each_port_policy "${port_policies}" cn_render_iptables_port_policy_rules
@@ -1291,7 +1307,7 @@ cn_render_apply_commands_nft() {
   local cloudflare_cidrs cloudflare_ipv6_cidrs
   cloudflare_cidrs="$(cn_cloudflare_cidrs 4)" || return 1
   cloudflare_ipv6_cidrs="$(cn_cloudflare_cidrs 6)" || return 1
-  local country_cidrs country_ipv6_cidrs
+  local country_cidrs country_ipv6_cidrs asn_gate_enabled=0
   country_cidrs="$(cn_country_gate_cidrs)" || return 1
   country_ipv6_cidrs="$(cn_country_gate_ipv6_cidrs)" || return 1
   local cidrs iface
@@ -1336,6 +1352,7 @@ cn_render_apply_commands_nft() {
   cn_for_each_port_policy "${port_policies}" cn_render_nft_port_policy_sets
   cn_render_nft_global_ip_sets
   cn_for_each_port_exception "${CN_PORT_EXCEPTIONS}" cn_render_nft_port_exception_sets
+  cn_render_asn_gate nft "$asns" "$port_policies" || return 1
 
   printf '  chain input {\n'
   printf '    type filter hook input priority %s; policy accept;\n' "${CN_NFT_HOOK_PRIORITY}"
@@ -1432,8 +1449,9 @@ cn_render_clear_commands() {
       cn_remove_jump_command FORWARD
       printf 'iptables -F %s 2>/dev/null || true\n' "${CN_CHAIN_NAME}"
       printf 'iptables -X %s 2>/dev/null || true\n' "${CN_CHAIN_NAME}"
+      printf 'iptables -F CN_ASN_GATE 2>/dev/null || true\niptables -X CN_ASN_GATE 2>/dev/null || true\n'
       # shellcheck disable=SC2016
-      printf 'ipset list -name 2>/dev/null | awk '\''$0 == "%s" || $0 ~ /^%s_(country|cf[46]|port_[0-9]+|g[ad]|e[0-9]+(ia|id|aa|ad))$/ { print "ipset destroy " $0 " 2>/dev/null || true" }'\'' | sh\n' "${CN_SET_NAME}" "${CN_SET_NAME}"
+      printf 'ipset list -name 2>/dev/null | awk '\''$0 == "%s" || $0 ~ /^%s_(country|asn|pa[0-9]+|cf[46]|port_[0-9]+|g[ad]|e[0-9]+(ia|id|aa|ad))$/ { print "ipset destroy " $0 " 2>/dev/null || true" }'\'' | sh\n' "${CN_SET_NAME}" "${CN_SET_NAME}"
       ;;
   esac
 }
@@ -1446,10 +1464,11 @@ cn_render_best_effort_clear_commands() {
   cn_remove_jump_command FORWARD
   printf 'iptables -F %s 2>/dev/null || true\n' "${CN_CHAIN_NAME}"
   printf 'iptables -X %s 2>/dev/null || true\n' "${CN_CHAIN_NAME}"
+  printf 'iptables -F CN_ASN_GATE 2>/dev/null || true\niptables -X CN_ASN_GATE 2>/dev/null || true\n'
   printf 'fi\n'
   printf 'if command -v ipset >/dev/null 2>&1; then\n'
   # shellcheck disable=SC2016
-  printf 'ipset list -name 2>/dev/null | awk '\''$0 == "%s" || $0 ~ /^%s_(country|cf[46]|port_[0-9]+|g[ad]|e[0-9]+(ia|id|aa|ad))$/ { print "ipset destroy " $0 " 2>/dev/null || true" }'\'' | sh\n' "${CN_SET_NAME}" "${CN_SET_NAME}"
+  printf 'ipset list -name 2>/dev/null | awk '\''$0 == "%s" || $0 ~ /^%s_(country|asn|pa[0-9]+|cf[46]|port_[0-9]+|g[ad]|e[0-9]+(ia|id|aa|ad))$/ { print "ipset destroy " $0 " 2>/dev/null || true" }'\'' | sh\n' "${CN_SET_NAME}" "${CN_SET_NAME}"
   printf 'fi\n'
 }
 

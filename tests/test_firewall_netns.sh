@@ -142,6 +142,30 @@ for backend in ${CN_TEST_BACKENDS:-nft iptables}; do
   if ip netns exec "${client}" ping -6 -e 4321 -c 1 -W 1 fd00:1234::1 >/dev/null 2>&1; then
     echo "${backend}: IPv6 bypass" >&2; exit 1
   fi
+  # Both source networks are outside CN. Only the explicit ASN may pass.
+  CN_ALLOWED_COUNTRIES=CN
+  CN_GLOBAL_IP_RULES=""
+  CN_PORT_EXCEPTIONS="18081=allow:AS64501"
+  cn_render_apply_commands '' all '' '' '18080=AS64500,US' CN > "${script_file}"
+  bash -e -o pipefail "${script_file}"
+  for protocol in tcp udp; do
+    probe 203.0.113.2 18080 "$protocol"
+    expect_blocked 203.0.113.2 18081 "$protocol"
+    expect_blocked 192.0.2.2 18080 "$protocol"
+    probe 192.0.2.2 18081 "$protocol"
+  done
+  CN_PORT_EXCEPTIONS="18081=deny:AS64501"
+  cn_render_apply_commands '' all '' AS64501 '' CN > "${script_file}"
+  bash -e -o pipefail "${script_file}"
+  for protocol in tcp udp; do
+    probe 192.0.2.2 18080 "$protocol"
+    expect_blocked 192.0.2.2 18081 "$protocol"
+  done
+  CN_PORT_EXCEPTIONS=""
+  cn_render_apply_commands '' all '' AS64501 '' CN > "${script_file}"
+  bash -e -o pipefail "${script_file}"
+  probe 192.0.2.2 18081 tcp
+  probe 192.0.2.2 18081 udp
   # Cloudflare is an explicit all-port, both-family exception, including UDP DNAT.
   CN_ALLOWED_COUNTRIES=CN
   CN_ALLOW_CLOUDFLARE=1

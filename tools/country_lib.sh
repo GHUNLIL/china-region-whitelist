@@ -102,7 +102,13 @@ cn_render_nft_country_gate() {
     printf '    %sip6 saddr @country_allowed_v6 counter accept\n' "${prefix}"
   fi
   printf '    %smeta nfproto ipv6 reject\n' "${prefix}"
-  printf '    %sip saddr != @country_allowed_v4 reject\n' "${prefix}"
+  if [[ "${asn_gate_enabled:-0}" == 1 ]]; then
+    local path=input
+    [[ -z "$prefix" ]] || path=forward
+    printf '    %smeta nfproto ipv4 jump asn_%s\n' "$prefix" "$path"
+  else
+    printf '    %sip saddr != @country_allowed_v4 reject\n' "$prefix"
+  fi
 }
 
 cn_render_clear_country_ipv6() {
@@ -157,4 +163,89 @@ cn_render_country_ipv6_guard() {
       printf 'ip6tables -I FORWARD 1 -o %s -m conntrack --ctstate DNAT -j CN_COUNTRY_V6\n' "${iface}"
     done
   fi
+}
+
+# An ASN match skips only the country check. RETURN resumes the existing
+# IP/port policy; ACCEPT here would bypass explicit denies and port restrictions.
+cn_asn_gate_port() {
+  local spec="$1" set_name="$2" proto port
+  for proto in tcp udp; do
+    if [[ "$gate_backend" == nft ]]; then
+      if [[ "$gate_path" == input ]]; then
+        printf '    %s dport %s ip saddr @%s return\n' "$proto" "$spec" "$set_name"
+      else
+        printf '    meta l4proto %s ct original proto-dst %s ip saddr @%s return\n' "$proto" "$spec" "$set_name"
+      fi
+    else
+      port="$(cn_iptables_port_spec "$spec")"
+      printf 'iptables -A CN_ASN_GATE -p %s -m conntrack --ctstate DNAT --ctorigdstport %s -m set --match-set %s src -j RETURN\n' "$proto" "$port" "$set_name"
+      printf 'iptables -A CN_ASN_GATE -p %s -m conntrack ! --ctstate DNAT --dport %s -m set --match-set %s src -j RETURN\n' "$proto" "$port" "$set_name"
+    fi
+  done
+}
+
+cn_asn_gate_policy() {
+  local index="$1" port="$2" selectors="$3" numbers
+  numbers="$(cn_list_asns_from_port_policies "$port=$selectors")" || return 1
+  [[ -n "$numbers" ]] || return 0
+  cn_asn_gate_set "pa$index" "$numbers" "$port"
+}
+
+cn_asn_gate_exception() {
+  local index="$1" port="$2" rules="$3" numbers set_name
+  numbers="$(cn_collect_port_exception_values "$rules" allow asn)" || return 1
+  [[ -n "$numbers" ]] || return 0
+  if [[ "$gate_backend" == nft ]]; then
+    set_name="$(cn_nft_port_exception_set_name "$index" allow asn)"
+  else
+    set_name="$(cn_port_exception_set_name "$index" allow asn)"
+  fi
+  cn_asn_gate_port "$port" "$set_name"
+}
+
+# Never reuse a mixed IP/region/ASN set as a country exception.
+cn_asn_gate_set() {
+  local suffix="$1" numbers="$2" port="${3:-}" ranges name
+  name="${CN_SET_NAME}_$suffix"
+  if [[ "$gate_path" == sets ]]; then
+    ranges="$(cn_collect_asn_cidrs ${numbers})" || return 1
+    [[ -n "$ranges" ]] || { echo 'ASN 白名单没有可用前缀。' >&2; return 1; }
+    if [[ "$gate_backend" == nft ]]; then
+      ranges="$(cn_normalize_ipv4_cidrs_for_nft <<<"$ranges")" || return 1
+      cn_render_nft_ip_set_definition "$name" "$ranges" "  "
+    else
+      cn_render_iptables_set_from_cidrs "$name" "$ranges"
+    fi
+  elif [[ -n "$port" ]]; then
+    cn_asn_gate_port "$port" "$name"
+  elif [[ "$gate_backend" == nft ]]; then
+    printf '    ip saddr @%s return\n' "$name"
+  else
+    printf 'iptables -A CN_ASN_GATE -m set --match-set %s src -j RETURN\n' "$name"
+  fi
+}
+
+cn_render_asn_gate() {
+  local gate_backend="$1" numbers="$2" policies="$3" gate_path=sets
+  [[ -n "$CN_ALLOWED_COUNTRIES" ]] || return 0
+  [[ -n "$numbers" || "$policies $CN_PORT_EXCEPTIONS" =~ [Aa][Ss][0-9] ]] || return 0
+  asn_gate_enabled=1
+  if [[ -n "$numbers" ]]; then cn_asn_gate_set asn "$numbers" || return 1; fi
+  cn_for_each_port_policy "$policies" cn_asn_gate_policy || return 1
+  for gate_path in input forward; do
+    if [[ "$gate_backend" == nft ]]; then
+      printf '  chain asn_%s {\n' "$gate_path"
+    else
+      printf 'iptables -N CN_ASN_GATE 2>/dev/null || true\niptables -F CN_ASN_GATE\n'
+    fi
+    if [[ -n "$numbers" ]]; then cn_asn_gate_set asn "$numbers"; fi
+    cn_for_each_port_exception "$CN_PORT_EXCEPTIONS" cn_asn_gate_exception || return 1
+    cn_for_each_port_policy "$policies" cn_asn_gate_policy || return 1
+    if [[ "$gate_backend" == nft ]]; then
+      printf '    ip saddr != @country_allowed_v4 reject\n  }\n'
+    else
+      printf 'iptables -A CN_ASN_GATE -m set ! --match-set %s_country src -j REJECT\n' "$CN_SET_NAME"
+      break
+    fi
+  done
 }

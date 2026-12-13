@@ -14,7 +14,7 @@ usage() {
   ./install.sh apply [--offline|--update|--update-optional]
                          交互选择整机白名单和端口优先白名单、应用防火墙并配置开机恢复
   ./install.sh dry-run [--offline|--update|--update-optional]
-                         交互选择整机白名单和端口优先白名单，只打印将执行的命令
+                         仅预览，不修改防火墙。终端显示摘要，输出重定向到文件可保存完整规则。
   ./install.sh apply --block-foreign [--offline]
     一键仅允许中国大陆 CN 入站访问（保留应用确认）。
   ./install.sh apply --allow-countries=CN,JP,SG [--offline]
@@ -150,7 +150,11 @@ interactive_select_codes() {
     local country_code country_name
     while IFS=$'\t' read -r country_code country_name; do
       [[ "${country_code}" =~ ^[A-Z]{2}$ && "${country_code}" != CN ]] || continue
-      menu_items+=("${country_name}（${country_code}）" "${country_code}")
+      if [[ "$country_name" == "$country_code" ]]; then
+        menu_items+=("$country_code" "$country_code")
+      else
+        menu_items+=("${country_name}（${country_code}）" "${country_code}")
+      fi
     done < "${DATA_DIR}/countries.tsv"
     for ((i = 0; i < ${#PROVINCE_MENU_LABELS[@]}; i++)); do
       menu_items+=("${PROVINCE_MENU_LABELS[$i]}" "${PROVINCE_MENU_CODES[$i]}")
@@ -929,7 +933,7 @@ Cloudflare AS13335 全端口例外：${CN_ALLOW_CLOUDFLARE}
 端口白名单：${ports_text}
 端口 IP/ASN 例外：${port_exception_text}
 
-优先级：Cloudflare AS13335 全端口例外（启用时） > 国家限制（启用时） > 端口+单 IP > 端口+ASN > 端口白名单 > 全局单 IP > 全局白名单。
+优先级：Cloudflare AS13335 全端口例外（启用时） > ASN 允许范围豁免国家限制 > 国家限制 > 端口+单 IP > 端口+ASN > 端口白名单 > 全局单 IP > 全局白名单。
 EOF
 }
 
@@ -960,7 +964,7 @@ show_config_visual() {
     printf '端口白名单：未配置\n' >&2
   fi
   printf '端口 IP/ASN 例外：%s\n' "${CONFIG_PORT_EXCEPTIONS:-未配置}" >&2
-  printf '\n优先级：Cloudflare AS13335 全端口例外（启用时） > 国家限制（启用时） > 端口+单 IP > 端口+ASN > 端口白名单 > 全局单 IP > 全局白名单。\n' >&2
+  printf '\n优先级：Cloudflare AS13335 全端口例外（启用时） > ASN 允许范围豁免国家限制 > 国家限制 > 端口+单 IP > 端口+ASN > 端口白名单 > 全局单 IP > 全局白名单。\n' >&2
   pause_visual
 }
 
@@ -1128,7 +1132,7 @@ edit_country_access_visual() {
   local countries input
   visual_single_select "国家访问限制（IPv4/IPv6 国家库；已建立连接保留）" \
     "一键屏蔽国外网络（仅允许中国大陆 CN）" "cn" \
-    "仅允许指定国家/地区（可多选）" "select" \
+    "仅允许指定国家/地区（可多选，保留 ASN 例外）" "select" \
     "关闭国家限制，使用普通白名单" "off" \
     "返回" "back"
   case "${VISUAL_SELECTED_VALUE}" in
@@ -1138,7 +1142,11 @@ edit_country_access_visual() {
       local -a items=()
       while IFS=$'\t' read -r code name; do
         [[ "${code}" =~ ^[A-Z]{2}$ ]] || continue
-        items+=("${name}（${code}）" "${code}")
+        if [[ "$name" == "$code" ]]; then
+          items+=("$code" "$code")
+        else
+          items+=("${name}（${code}）" "${code}")
+        fi
       done < "${DATA_DIR}/countries.tsv"
       visual_multi_select "允许访问的国家/地区" 0 "${CN_ALLOWED_COUNTRIES}" "${items[@]}"
       [[ "${VISUAL_CANCELLED}" -eq 0 ]] || return 0
@@ -1178,7 +1186,9 @@ interactive_config_editor() {
   while true; do
     title="$(config_editor_title)"
     if [[ "${dry_run}" == "1" ]]; then
-      done_label="完成配置并预览规则"
+      done_label="仅预览，不应用、不保存"
+      title="【预览模式】退出后配置不会生效。
+${title}"
     else
       done_label="完成配置并进入应用确认"
     fi
@@ -1448,6 +1458,15 @@ prepare_data_for_mode() {
   echo "本地预制数据已就绪：地区、家宽及全部内置 ASN；菜单和应用阶段不再临时下载这些 ASN。" >&2
 }
 
+preview_rules() {
+  if [[ -t 1 ]]; then
+    cn_render_apply_commands "$@" | awk 'END {printf "预览生成 %d 行，已省略完整规则。\n", NR}'
+  else
+    cn_render_apply_commands "$@"
+  fi
+  printf '仅预览，未应用或保存。正式部署请运行 bash %q apply --offline 并确认。\n' "${ROOT}/install.sh" >&2
+}
+
 run_apply_or_dry_run() {
   local dry_run="$1"
   local update_mode="$2"
@@ -1526,12 +1545,12 @@ ASN 白名单：${selected_asns_text:-未配置}
 SSH 临时白名单：${client_ip:-未加入}
 防火墙后端：$(cn_effective_firewall_backend)"
   if [[ -n "${CN_ALLOWED_COUNTRIES}" ]]; then
-    final_summary+=$'\n除显式 Cloudflare 例外外，国家限制优先于 ASN/IP/端口允许规则，SSH 临时 IP 也不能绕过。\nIPv6 按所选国家库放行，未匹配来源拒绝；IPv4 省份和 ASN 规则不适用于 IPv6。'
+    final_summary+=$'\n显式允许的 IPv4 ASN 优先于国家限制，端口 ASN 仅在指定端口生效。其他 IP、地区和临时 SSH 允许规则仍受国家限制。\nIPv6 按所选国家库放行，未匹配来源拒绝；IPv4 省份和 ASN 规则不适用于 IPv6。'
   fi
   printf '\n配置预览\n\n%s\n\n' "${final_summary}"
 
   if [[ "${dry_run}" == "1" ]]; then
-    cn_render_apply_commands "${client_ip}" "${selected_forward_mode}" "${selected_forward_ifaces_text}" "${selected_asns_text}" "${selected_port_policies}" "${selected_codes[@]}"
+    preview_rules "${client_ip}" "${selected_forward_mode}" "${selected_forward_ifaces_text}" "${selected_asns_text}" "${selected_port_policies}" "${selected_codes[@]}"
     return
   fi
 

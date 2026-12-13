@@ -44,7 +44,9 @@
 bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/GHUNLIL/china-region-whitelist/main/bootstrap.sh)
 ```
 
-建议先预览将要执行的规则：
+多选菜单按 N、P 翻页，空格选择，回车把选择带回编辑器。正式部署需选择「完成配置并进入应用确认」，并在验证新连接后确认保存。
+
+`dry-run` 仅预览，不保存也不应用。交互终端显示摘要，重定向标准输出到文件可保留完整规则。
 
 ```bash
 bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/GHUNLIL/china-region-whitelist/main/bootstrap.sh) dry-run
@@ -109,7 +111,7 @@ sudo bash install.sh apply --no-cloudflare
 
 CF 代理网站的源站看到的是 Cloudflare 来源；如果还需要按真实访客国家限制，应在 Cloudflare 或网站层配置。
 
-除开启的 Cloudflare 例外外，IPv4 会先拒绝国家范围外的新连接，再按以下规则判断。普通规则优先级从高到低如下：
+显式允许的 IPv4 ASN 优先于国家限制。全局 ASN 在所有受管端口跳过国家检查，端口白名单中的 ASN 和端口 ASN 允许例外只在指定 TCP/UDP 端口跳过该检查。DNAT 按转发前的原始端口判断。其他来源仍须通过国家检查。通过检查后继续按下列优先级判断，显式 Cloudflare 全端口例外保持不变。
 
 1. 单端口+单 IP 允许/屏蔽；同一单 IP 不允许同时配置相反动作。
 2. 单端口+ASN 允许/屏蔽；若同一来源同时命中端口 IP 与端口 ASN，以更具体的单 IP 为准。
@@ -145,7 +147,7 @@ bash <(curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/GHUNLIL
 ```
 
 - 使用两位国家/地区代码，不区分大小写，支持逗号分隔；完整列表在 `data/countries.tsv`。本次随包提供 238 个有 IPv4 分配数据的国家/地区。
-- 国家限制在既有连接、回环保护和显式 Cloudflare 例外之后，在普通 ASN、单 IP、端口允许规则之前执行。普通 ASN 白名单不能绕过国家限制；IPv4 国家范围内仍按原有端口和 IP 规则判断。
+- 升级提示：启用国家限制且已有 ASN 白名单时，指定 ASN 的境外 IPv4 前缀也会获得相应范围的国家豁免。若要求严格限制国家，请移除相关 ASN 允许项并关闭 Cloudflare 例外。端口限制和拒绝规则仍按原有顺序执行。
 - 与原脚本一样，默认覆盖本机 `INPUT` 和 DNAT 入站 `FORWARD`，包括 TCP/UDP；不管理 `OUTPUT`、普通路由转发，也不终止已建立连接。接口限定仍生效。
 - **IPv4 和 IPv6 均按所选国家库放行**，未匹配的新连接拒绝；保留回环、已建立连接和必要 ICMPv6 控制报文。iptables 后端需要 `ip6tables`，缺少时会尝试安装依赖。
 - SSH 临时 IP 也不能绕过国家限制。如果管理 IP 不在所选国家范围内，新 SSH 连接会被拒绝；务必通过新连接确认后再保存。超时清理和 `clear` 会一并移除 IPv6 防护规则。

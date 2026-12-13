@@ -23,25 +23,38 @@ class CountryAccessTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), '203.0.113.0/24')
 
-    def test_country_gate_precedes_all_allow_exceptions_in_both_backends(self):
+    def test_explicit_asns_skip_only_the_country_gate(self):
         for backend in ('nft', 'iptables'):
             with self.subTest(backend=backend):
                 result = run_firewall_lib(
                     f"CN_FIREWALL_BACKEND={backend} CN_ALLOWED_COUNTRIES='CN JP' "
                     "CN_GLOBAL_IP_RULES='allow:192.0.2.1' CN_PORT_EXCEPTIONS='443=allow:AS64500' "
-                    "cn_render_apply_commands '192.0.2.2' all '' AS64501 '22=US' CN JP")
+                    "cn_render_apply_commands '192.0.2.2' all '' AS64501 '22=US,AS64500' CN JP")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 out = result.stdout
                 if backend == 'nft':
                     self.assertIn('set country_allowed_v4 {', out)
-                    self.assertIn('ct status dnat ip saddr != @country_allowed_v4 reject', out)
-                    self.assertLess(out.index('ip saddr != @country_allowed_v4 reject'), out.index('tcp dport 443 ip saddr'))
+                    self.assertIn('ct status dnat meta nfproto ipv4 jump asn_forward', out)
+                    self.assertLess(out.index('ct state established,related accept'), out.index('jump asn_input'))
+                    self.assertLess(out.index('jump asn_input'), out.index('tcp dport 443 ip saddr @port_exception_1_asn_allow_v4 accept'))
                     self.assertIn('meta nfproto ipv6 reject', out)
-                    self.assertLess(out.index('ct state established,related accept'), out.index('ip saddr != @country_allowed_v4 reject'))
+                    for path in ('input', 'forward'):
+                        gate = out.split('chain asn_' + path + ' {')[1].split('}')[0]
+                        self.assertIn('ip saddr @cn_region_whitelist_asn return', gate)
+                        self.assertIn('ip saddr @port_exception_1_asn_allow_v4 return', gate)
+                        self.assertIn('ip saddr @cn_region_whitelist_pa1 return', gate)
+                        self.assertNotIn(' accept', gate)
+                        self.assertTrue(gate.strip().endswith('ip saddr != @country_allowed_v4 reject'))
+                    subset = out.split('set cn_region_whitelist_pa1 {')[1].split('}')[0]
+                    self.assertIn('203.0.113.0/24', subset)
+                    self.assertNotIn('192.0.2.0/24', subset)
                 else:
                     gate = '-m set ! --match-set cn_region_whitelist_country src -j REJECT'
-                    self.assertIn(gate, out)
-                    self.assertLess(out.index(gate), out.index('--ctorigdstport 443'))
+                    self.assertIn('iptables -A CN_REGION_WHITELIST -j CN_ASN_GATE', out)
+                    self.assertLess(out.index('--match-set cn_region_whitelist_asn src -j RETURN'), out.index(gate))
+                    self.assertLess(out.index('--ctorigdstport 443'), out.index(gate))
+                    self.assertIn('! --ctstate DNAT --dport 22 -m set --match-set cn_region_whitelist_pa1 src -j RETURN', out)
+                    self.assertNotIn('ipset add cn_region_whitelist_pa1 192.0.2.', out)
                     self.assertIn('ip6tables -A CN_COUNTRY_V6 -j REJECT', out)
                     self.assertIn('ip6tables -I FORWARD 1 -m conntrack --ctstate DNAT -j CN_COUNTRY_V6', out)
                 # Shell parsing of generated commands (without running them).
@@ -134,11 +147,21 @@ restore_rules offline
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('nft -f', result.stdout)
 
+    def test_default_route_cannot_grant_asn_exemption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'AS64501.txt').write_text('0.0.0.0/0\n')
+            result = run_firewall_lib(
+                f"CN_BUNDLED_ASN_DIR={shlex.quote(tmp)} CN_ALLOWED_COUNTRIES=CN "
+                "CN_FIREWALL_BACKEND=nft cn_render_apply_commands '' all '' AS64501 '' CN")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('0.0.0.0/0', result.stdout)
+
     def test_clear_removes_ipv6_guard_and_country_set(self):
         result = run_firewall_lib('cn_render_best_effort_clear_commands')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('ip6tables -X CN_COUNTRY_V6', result.stdout)
-        self.assertIn('(country|cf[46]|port_', result.stdout)
+        self.assertIn('(country|asn|pa[0-9]+|cf[46]|port_', result.stdout)
+        self.assertIn('iptables -X CN_ASN_GATE', result.stdout)
         result = run_firewall_lib("CN_FIREWALL_BACKEND=iptables cn_render_apply_commands '' all '' '' '' CN")
         self.assertNotIn('ip6tables -I INPUT', result.stdout)
         self.assertIn('ip6tables -X CN_COUNTRY_V6', result.stdout)
